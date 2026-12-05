@@ -1,0 +1,1 @@
+{"fix":{"extend_short_ms":833,"min_gap_ms":83,"trim_overlaps":true},"input":"sample.srt","output":"fixed.srt"}

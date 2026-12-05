@@ -1,0 +1,10 @@
+/target
+*.srt.orig
+fixed.srt
+fixed-*.srt
+fixed-*.vtt
+*.wav
+.env
+*.pem
+*.key
+credentials.json
