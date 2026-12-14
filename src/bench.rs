@@ -77,43 +77,42 @@ fn time_it<F: FnMut()>(mut f: F) -> Vec<f64> {
 }
 
 /// Run the benchmark on the sample files in `examples/`.
-pub fn run(examples_dir: &std::path::Path) -> Result<Benchmark, String> {
-    let sample_path = examples_dir.join("sample.srt");
-    let sample_text = std::fs::read_to_string(&sample_path)
-        .map_err(|e| format!("cannot read {}: {e}", sample_path.display()))?;
+pub fn run() -> Result<Benchmark, String> {
+    let sample_text = include_str!("../examples/sample.srt");
+
     let mut timings = Vec::new();
 
     timings.push(Timing {
         job: "parse sample.srt (24 cues)".into(),
         runs_ms: time_it(|| {
-            let _ = parse(&sample_text, Format::Srt).unwrap();
+            let _ = parse(sample_text, Format::Srt).unwrap();
         }),
     });
     timings.push(Timing {
         job: "parse + QC sample.srt".into(),
         runs_ms: time_it(|| {
-            let sub = parse(&sample_text, Format::Srt).unwrap();
+            let sub = parse(sample_text, Format::Srt).unwrap();
             let _ = check(&sub, &QcConfig::default());
         }),
     });
     timings.push(Timing {
         job: "parse + fix sample.srt".into(),
         runs_ms: time_it(|| {
-            let mut sub = parse(&sample_text, Format::Srt).unwrap();
+            let mut sub = parse(sample_text, Format::Srt).unwrap();
             let _ = apply_fix(&mut sub, &FixOptions::default());
         }),
     });
     timings.push(Timing {
         job: "parse + convert SRT -> VTT".into(),
         runs_ms: time_it(|| {
-            let sub = parse(&sample_text, Format::Srt).unwrap();
+            let sub = parse(sample_text, Format::Srt).unwrap();
             let _ = serialize(&sub, Format::Vtt);
         }),
     });
     timings.push(Timing {
         job: "parse + convert SRT -> ASS".into(),
         runs_ms: time_it(|| {
-            let sub = parse(&sample_text, Format::Srt).unwrap();
+            let sub = parse(sample_text, Format::Srt).unwrap();
             let _ = serialize(&sub, Format::Ass);
         }),
     });
@@ -149,8 +148,7 @@ mod tests {
 
     #[test]
     fn benchmark_runs_on_examples() {
-        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples");
-        let b = run(&dir).unwrap();
+        let b = run().unwrap();
         assert_eq!(b.timings.len(), 5);
         assert!(b.token_saving > 1.0, "saving {}", b.token_saving);
         assert!(b.spec_tokens < b.hand_fixed_tokens);

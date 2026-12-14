@@ -9,10 +9,14 @@
 
 mod bench;
 mod fix;
+mod layout;
+mod legacy;
 mod mcp;
+mod parts;
 mod qc;
 mod retime;
 mod subs;
+mod timeline;
 mod util;
 
 use clap::{Parser, Subcommand};
@@ -23,7 +27,7 @@ use std::path::PathBuf;
     name = "subkit",
     version,
     about = "Free open-source subtitle timing & QC CLI for AI agents — check, retime and convert SRT/VTT/ASS subtitles in one command, offline, in Rust. MCP server included.",
-    long_about = "subkit checks, retimes and converts SRT/VTT/ASS subtitles — overlap detection, reading-speed (CPS) check, min/max duration, gap check, line-length check, shift/scale timing, format conversion, batch mode — headless, offline, no cloud, no API key.\n\nFree core (80% of a real subtitle QC tool): SRT/VTT/ASS parse + validate + convert, overlap/CPS/duration/gap/line-length checks with machine-readable JSON, shift/scale timing, automatic safe fixes (trim overlaps, enforce gaps, extend short cues), batch mode, and an MCP server (stdio, 4 tools).\n\nNot in free: karaoke styling, burn-in rendering (needs video encode), ASR transcription, batch cloud API (planned Pro, $10-29/month)."
+    long_about = "subkit checks, retimes and converts SRT/VTT/ASS subtitles — overlap detection, reading-speed (CPS) check, min/max duration, gap check, line-length check, shift/scale timing, format conversion, batch mode — headless, offline, no cloud, no API key.\n\nFree core: SRT/VTT/ASS parse + validate + convert, overlap/CPS/duration/gap/line-length checks with machine-readable JSON, shift/scale timing, automatic safe fixes (trim overlaps, enforce gaps, extend short cues), batch mode, and an MCP server (stdio, 4 tools).\n\nNot implemented in this CLI: karaoke styling, burn-in rendering, ASR transcription or hosted batch API."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -32,6 +36,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Apply a selected-range SRT nudge, same-text or same-time merge from JSON. Omit output for preview.
+    Timeline { job: PathBuf },
+    /// Convert plain UTF-8 SRT to or from MicroDVD or SubViewer 2 .sub using a JSON job.
+    Legacy { job: PathBuf },
+    /// Preview or execute an SRT file split or join from a JSON job.
+    Parts { job: PathBuf },
+    /// Inspect or repair SRT line breaks and reading speed under a JSON policy.
+    Readability { job: PathBuf },
     /// Run subtitle QC: overlaps, reading speed (CPS), too-short /
     /// too-long cues, gaps under 2 frames, line length, line count,
     /// empty cues, out-of-order cues. Machine-readable with --json.
@@ -179,6 +191,30 @@ fn write_subtitle(
 
 fn run(cmd: Commands) -> Result<i32, String> {
     match cmd {
+        Commands::Readability { job } => {
+            let value = serde_json::from_str(&util::read_capped_text(&job, 1048576)?)
+                .map_err(|_| "invalid readability JSON")?;
+            println!("{}", layout::run(&value)?);
+            Ok(0)
+        }
+        Commands::Parts { job } => {
+            let value = serde_json::from_str(&util::read_capped_text(&job, 1048576)?)
+                .map_err(|_| "invalid parts JSON")?;
+            println!("{}", parts::run(&value)?);
+            Ok(0)
+        }
+        Commands::Legacy { job } => {
+            let value = serde_json::from_str(&util::read_capped_text(&job, 1048576)?)
+                .map_err(|_| "invalid legacy JSON")?;
+            println!("{}", legacy::run(&value)?);
+            Ok(0)
+        }
+        Commands::Timeline { job } => {
+            let value = serde_json::from_str(&util::read_capped_text(&job, 1048576)?)
+                .map_err(|_| "invalid timeline JSON")?;
+            println!("{}", timeline::run(&value)?);
+            Ok(0)
+        }
         Commands::Check { input, json } => {
             let (sub, _) = load_subtitle(&input)?;
             let report = qc::check(&sub, &qc::QcConfig::default());
@@ -264,6 +300,9 @@ fn run(cmd: Commands) -> Result<i32, String> {
         Commands::Fix { spec, json } => {
             let spec_path = spec.clone();
             let spec = fix::load_spec(&spec_path)?;
+            if util::same_file(&spec_path, std::path::Path::new(&spec.output)) {
+                return Err("output path must differ from the fix spec".to_string());
+            }
             let report = fix::run_spec(&spec)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
@@ -303,6 +342,15 @@ fn run(cmd: Commands) -> Result<i32, String> {
             }
             let mut results: Vec<serde_json::Value> = Vec::new();
             let mut ok = 0usize;
+            // Protect the batch document and all existing sources before
+            // writing any job. New outputs can still feed a later job.
+            let mut protected_inputs = vec![batch.clone()];
+            protected_inputs.extend(
+                jobs.iter()
+                    .filter_map(|job| job.get("input")?.as_str())
+                    .map(PathBuf::from)
+                    .filter(|path| path.exists()),
+            );
             // Duplicate outputs (audit M6): two jobs writing the same
             // file would silently destroy the first job's output. The
             // second job fails instead; the other jobs still run.
@@ -316,7 +364,19 @@ fn run(cmd: Commands) -> Result<i32, String> {
                         continue;
                     }
                 };
-                let norm_out = util::normalize_path(std::path::Path::new(&spec.output));
+                let out_path = std::path::Path::new(&spec.output);
+                if out_path.exists()
+                    && protected_inputs
+                        .iter()
+                        .any(|input| util::same_file(input, out_path))
+                {
+                    results.push(serde_json::json!({
+                        "ok": false, "input": spec.input,
+                        "error": "output would overwrite a batch input or the batch document"
+                    }));
+                    continue;
+                }
+                let norm_out = util::normalize_path(out_path);
                 // Only outputs that were actually written count: a
                 // job that failed wrote nothing, so a later job may
                 // still use the same path.
@@ -376,8 +436,7 @@ fn run(cmd: Commands) -> Result<i32, String> {
             Ok(0)
         }
         Commands::Benchmark => {
-            let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples");
-            let b = bench::run(&dir)?;
+            let b = bench::run()?;
             println!("{}", serde_json::to_string_pretty(&b).unwrap());
             Ok(0)
         }

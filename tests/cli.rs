@@ -317,3 +317,47 @@ fn version_prints() {
     assert_eq!(code, 0);
     assert!(out.contains("subkit 0.1.0"), "{out}");
 }
+
+#[test]
+fn fix_protects_its_own_job_file() {
+    let dir = workdir("fix-spec-preserved");
+    copy_example(&dir, "sample.srt");
+    let doc = r#"{"input":"sample.srt","output":"job.json"}"#;
+    std::fs::write(dir.join("job.json"), doc).unwrap();
+    let result = Command::new(bin())
+        .current_dir(&dir)
+        .args(["fix", "job.json"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    assert_eq!(std::fs::read_to_string(dir.join("job.json")).unwrap(), doc);
+}
+
+#[test]
+fn batch_does_not_replace_other_sources_or_its_manifest() {
+    let dir = workdir("batch-preserve-sources");
+    copy_example(&dir, "sample.srt");
+    let other = copy_example(&dir, "sample.vtt");
+    let original = std::fs::read(&other).unwrap();
+    let doc = r#"{"jobs":[
+        {"input":"sample.srt","output":"sample.vtt"},
+        {"input":"sample.srt","output":"batch.json"},
+        {"input":"sample.vtt","output":"fixed.vtt"},
+        {"input":"fixed.vtt","output":"next.vtt"}
+    ]}"#;
+    std::fs::write(dir.join("batch.json"), doc).unwrap();
+    let result = Command::new(bin())
+        .current_dir(&dir)
+        .args(["batch", "batch.json", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(result.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["ok"], 2);
+    assert_eq!(std::fs::read(other).unwrap(), original);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("batch.json")).unwrap(),
+        doc
+    );
+    assert!(dir.join("next.vtt").is_file());
+}

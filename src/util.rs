@@ -128,8 +128,15 @@ fn open_regular_file_inner(path: &Path) -> Result<std::fs::File, String> {
 
 #[cfg(not(unix))]
 fn open_regular_file_inner(path: &Path) -> Result<std::fs::File, String> {
-    let md =
-        std::fs::metadata(path).map_err(|e| format!("cannot stat {}: {e}", safe_display(path)))?;
+    let md = std::fs::metadata(path).map_err(|e| {
+        // Keep the missing-input diagnostic consistent with the Unix open path.
+        let operation = if e.kind() == std::io::ErrorKind::NotFound {
+            "open"
+        } else {
+            "stat"
+        };
+        format!("cannot {operation} {}: {e}", safe_display(path))
+    })?;
     if !md.is_file() {
         return Err(format!("not a regular file: {}", safe_display(path)));
     }
@@ -213,7 +220,63 @@ fn open_output_file_inner(path: &Path) -> Result<std::fs::File, String> {
     Ok(file)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn check_windows_output(path: &Path, attributes: u32, links: u32) -> Result<(), String> {
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(format!(
+            "output path is a symlink or reparse point: {}",
+            safe_display(path)
+        ));
+    }
+    if links != 1 {
+        return Err(format!(
+            "output path has {links} hard links — refusing to truncate it: {}",
+            safe_display(path)
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn open_output_file_inner(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+        GetFileInformationByHandle,
+    };
+
+    // Open the leaf itself, never its symlink target. No truncation until the
+    // same handle has passed the regular-file, reparse and link-count checks.
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| format!("cannot open {}: {e}", safe_display(path)))?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: file owns the live handle for this call; info is writable and
+    // uses the Win32 layout. Never use its contents on a failed query.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(format!("cannot inspect output {}: {e}", safe_display(path)));
+    }
+    check_windows_output(path, info.dwFileAttributes, info.nNumberOfLinks)?;
+    if !file
+        .metadata()
+        .map_err(|e| format!("cannot stat {}: {e}", safe_display(path)))?
+        .is_file()
+    {
+        return Err(format!("not a regular file: {}", safe_display(path)));
+    }
+    file.set_len(0)
+        .map_err(|e| format!("cannot truncate {}: {e}", safe_display(path)))?;
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn open_output_file_inner(path: &Path) -> Result<std::fs::File, String> {
     // Refuse symlinks (same rule as the Unix O_NOFOLLOW branch).
     if let Ok(md) = std::fs::symlink_metadata(path) {
@@ -329,21 +392,18 @@ mod tests {
     fn output_refuses_hardlink() {
         // Regression (audit M2): a hardlinked output must be refused
         // BEFORE any truncation, so the shared inode survives.
-        let dir = std::env::temp_dir().join("subkit-util-hardlink");
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = std::env::temp_dir().join(format!("subkit-util-hardlink-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
         let victim = dir.join("victim.txt");
-        let _ = std::fs::write(&victim, b"KEEP-ME");
+        std::fs::write(&victim, b"KEEP-ME").unwrap();
         let link = dir.join("hard-out.srt");
-        let _ = std::fs::remove_file(&link);
-        #[cfg(unix)]
         std::fs::hard_link(&victim, &link).unwrap();
-        #[cfg(not(unix))]
-        std::fs::write(&link, b"x").unwrap();
         let err = open_output_file(&link).expect_err("hardlinked output must be refused");
         assert!(err.contains("hard link"), "{err}");
         assert_eq!(std::fs::read(&victim).unwrap(), b"KEEP-ME");
         let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_file(&victim);
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]
@@ -391,21 +451,36 @@ mod tests {
 
     #[test]
     fn output_refuses_symlink() {
-        let dir = std::env::temp_dir().join("subkit-util-symlink");
-        let _ = std::fs::create_dir_all(&dir);
+        let dir = std::env::temp_dir().join(format!("subkit-util-symlink-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
         let target = dir.join("target.txt");
-        let _ = std::fs::write(&target, b"keep me");
+        std::fs::write(&target, b"keep me").unwrap();
         let link = dir.join("link.srt");
-        let _ = std::fs::remove_file(&link);
         #[cfg(unix)]
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        #[cfg(not(unix))]
-        std::fs::write(&link, b"x").unwrap();
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+            let err = check_windows_output(&link, FILE_ATTRIBUTE_REPARSE_POINT, 1).unwrap_err();
+            assert!(err.contains("symlink"), "{err}");
+            if let Err(e) = std::os::windows::fs::symlink_file(&target, &link) {
+                if e.raw_os_error() == Some(1314) {
+                    println!("SUBKIT_WINDOWS_SYMLINK=NOT_RUN_PRIVILEGE_1314");
+                    std::fs::remove_file(&target).unwrap();
+                    std::fs::remove_dir(&dir).unwrap();
+                    return;
+                }
+                panic!("could not create test symlink: {e}");
+            }
+        }
         let err = open_output_file(&link).expect_err("symlink output must be refused");
         assert!(err.contains("symlink"), "{err}");
         assert_eq!(std::fs::read(&target).unwrap(), b"keep me");
+        #[cfg(windows)]
+        println!("SUBKIT_WINDOWS_SYMLINK=PASS");
         let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]
